@@ -1,23 +1,42 @@
-name: Reproduce VSE folder order
+name: Validate VSE folder ordering
 on:
   push:
     branches: ['checks/vse-folder']
 permissions:
   contents: read
 jobs:
+  validate:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: e02c6f63773d59bd96a3dda6600c9a036da845c7
+          fetch-depth: 2
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - run: git diff --check HEAD^ HEAD
+      - run: python tools/sync_shared.py --check
+      - run: python tools/validate_skills.py --strict
+      - run: python -m unittest discover -s tests/unit
+      - run: python tools/trigger_check.py
+      - run: node --test cli/blender-skills.test.js
+
   blender-tests:
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
       matrix:
-        blender: ["5.3.1"]
+        blender: ["5.2.3", "5.2.5", "5.3.0", "5.3.1"]
     env:
       BLENDER_VERSION: ${{ matrix.blender }}
       BAS_SKIP_GPU: "1"   # CPU render and compositor tests still run.
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          ref: d26a1324ab74b5e1b952b1f7d5e776231d3aae8e
+          ref: e02c6f63773d59bd96a3dda6600c9a036da845c7
+          fetch-depth: 2
           persist-credentials: false
       - uses: actions/cache@v4
         id: cache
@@ -49,27 +68,18 @@ jobs:
           tar -xJf "$file" -C ~/blender --strip-components=1
       - name: System libs
         run: sudo apt-get update && sudo apt-get install -y libxi6 libxkbcommon0 libxxf86vm1 libxfixes3 libxrender1 libgl1 libegl1 libsm6
-      - name: Confirm the unmodified importer puts frame 10 before frame 2
+      - name: Check the new regression fails with the old importer
         run: |
-          cat > "$RUNNER_TEMP/check.py" <<'PY'
-          import sys
-          from pathlib import Path
-          import bpy
-          sys.path.insert(0, str(Path.cwd() / "tests"))
-          from run_all import TMP, skill_module
-          from test_video import _png
-
-          print("Blender", bpy.app.version_string)
-          ve = skill_module("blender-video-editing", "vse_edit")
-          d = TMP / "shot"
-          d.mkdir()
-          for n in (10, 2, 1):
-              _png(d / f"frame_{n}.png", (0.5, 0.5, 0.5))
-          report = ve.run(clips=[str(d)])
-          strip = bpy.data.scenes[report["scene"]].sequence_editor.strips[0]
-          actual = [element.filename for element in strip.elements]
-          print("Actual strip order:", actual)
-          print("Expected strip order:", ["frame_1.png", "frame_2.png", "frame_10.png"])
-          assert actual == ["frame_1.png", "frame_10.png", "frame_2.png"], actual
-          PY
-          ~/blender/blender -b --factory-startup --python-exit-code 1 -P "$RUNNER_TEMP/check.py"
+          source=skills/blender-video-editing/scripts/vse_edit.py
+          git restore --source=HEAD^ -- "$source"
+          code=0
+          BLENDER_EXE=~/blender/blender python3 tools/run_tests.py test_vse_folder >"$RUNNER_TEMP/red.log" 2>&1 || code=$?
+          cat "$RUNNER_TEMP/red.log"
+          test "$code" -eq 1
+          grep -F 'FAIL test_video::test_vse_folder' "$RUNNER_TEMP/red.log"
+          grep -F 'frame_10.png' "$RUNNER_TEMP/red.log"
+          git restore --source=HEAD -- "$source"
+      - name: Run tests
+        run: BLENDER_EXE=~/blender/blender python3 tools/run_tests.py
+      - name: Exercise the packaged command line
+        run: BLENDER_EXE=~/blender/blender python3 tools/smoke_agent.py
